@@ -356,3 +356,5 @@ assets-unmount() {
   "$unmount_bin" -u "$mnt" && echo "unmounted $mnt" && rmdir "$mnt" 2>/dev/null
 }
 # <<< rclone <-> godot assets <<<
+export OLLAMA_NOHISTORY=1
+export OLLAMA_NOHISTORY=1

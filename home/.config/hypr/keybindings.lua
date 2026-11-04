@@ -73,7 +73,7 @@ hl.bind(mainMod .. " + CTRL + L", hl.dsp.group.next())
 
 -- Screenshot/Screencapture
 hl.bind(mainMod .. " + P", hl.dsp.exec_cmd("screenshot s")) -- partial screenshot capture
-hl.bind(mainMod .. " + CTRL + P", hl.dsp.exec_cmd("screenshot sf")) -- partial screenshot capture (frozen screen)
+hl.bind(mainMod .. " + CTRL + P", hl.dsp.exec_cmd("screenshot a")) -- partial screenshot capture, then draw on it (satty)
 hl.bind(mainMod .. " + ALT + P", hl.dsp.exec_cmd("screenshot m")) -- monitor screenshot capture
 hl.bind("Print", hl.dsp.exec_cmd("screenshot p")) -- all monitors screenshot capture
 

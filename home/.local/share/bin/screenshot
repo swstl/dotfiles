@@ -1,24 +1,39 @@
 #!/bin/bash
 
 freeze_and_select() {
-  # wayfreeze freezes screen, runs command, then unfreezes
-  wayfreeze --hide-cursor &
+  # hyprpicker overlays a frozen copy of every monitor until killed
+  hyprpicker -r -z -d -q &
   PID=$!
-  sleep 0.1
+  sleep 0.2
 
   AREA=$(slurp -w 0)
 
-  if [ -n "$AREA" ]; then
-    grim -g "$AREA" - | wl-copy --type image/png
-    notify-send "Screenshot copied!"
+  if [ -z "$AREA" ]; then
+    kill $PID 2>/dev/null
+    return
   fi
 
-  kill $PID 2>/dev/null
+  if [ "$1" = annotate ]; then
+    # capture first, then drop the frozen overlay so it doesn't cover satty
+    IMG=$(mktemp --suffix=.png)
+    grim -g "$AREA" "$IMG"
+    kill $PID 2>/dev/null
+    satty --filename "$IMG" --copy-command wl-copy --early-exit
+    rm -f "$IMG"
+  else
+    grim -g "$AREA" - | wl-copy --type image/png
+    kill $PID 2>/dev/null
+    notify-send "Screenshot copied!"
+  fi
 }
 
 case "$1" in
 s|sf)  # Select Area (Frozen)
   freeze_and_select
+  ;;
+
+a)  # Select Area (Frozen), then annotate in satty
+  freeze_and_select annotate
   ;;
 
 m)  # Active Monitor
