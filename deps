@@ -17,3 +17,5 @@ neovim
 uv
 nodejs
 npm
+deepfilternet-ladspa
+swh-plugins

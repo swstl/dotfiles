@@ -155,6 +155,10 @@ else
     echo "  no deps file found, skipping."
 fi
 
+# Mic noise filter (home/.config/pipewire/filter-chain.conf.d); needs the plugins from deps
+echo "Enabling mic noise filter..."
+systemctl --user enable --now filter-chain.service || echo -e "\033[31mCould not enable filter-chain.service.\033[0m"
+
 # Allow sddm to traverse home dir so it can read theme files symlinked from dotfiles
 if id sddm &>/dev/null; then
     echo "Granting sddm traverse access to $HOME..."
