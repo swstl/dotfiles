@@ -69,6 +69,7 @@ hl.window_rule({ match = { class = "org.pulseaudio.pavucontrol" }, float = true 
 hl.window_rule({ match = { class = "blueman-manager" }, float = true })
 hl.window_rule({ match = { class = "nm-applet" }, float = true })
 hl.window_rule({ match = { class = "nm-connection-editor" }, float = true })
+hl.window_rule({ match = { class = "local.clipedit" }, float = true, center = true }) -- clip editor after a screen recording
 hl.window_rule({ match = { class = "org.kde.polkit-kde-authentication-agent-1" }, float = true })
 
 hl.window_rule({ match = { class = "Signal" }, float = true }) -- Signal-Gtk

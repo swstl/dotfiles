@@ -21,7 +21,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP") -- for XDPH
     hl.exec_cmd("dbus-update-activation-environment --systemd --all") -- for XDPH
     hl.exec_cmd("systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP") -- for XDPH
-    hl.exec_cmd("polkitkdeauth") -- authentication dialogue for GUI apps
+    hl.exec_cmd("systemctl --user start hyprpolkitagent") -- authentication dialogue for GUI apps
     hl.exec_cmd("waybar") -- launch the system bar
     hl.exec_cmd("blueman-applet") -- systray app for Bluetooth
     hl.exec_cmd("udiskie --no-automount --smart-tray") -- front-end that allows to manage removable media
@@ -77,13 +77,13 @@ hl.config({
 })
 
 -- to not swap escape and caps on the jarne, cus we donnt want that
-hl.device({ name = "jeffrey-lim-jarne-blade-left-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle" }) -- No caps swap
-hl.device({ name = "jeffrey-lim-jarne-blade-right-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle" }) -- No caps swap
-hl.device({ name = "jarne-blade-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle" }) -- No caps swap
-hl.device({ name = "jeffrey-lim-jarne-left-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle" }) -- No caps swap
+hl.device({ name = "jeffrey-lim-jarne-blade-left-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle", resolve_binds_by_sym = true }) -- No caps swap
+hl.device({ name = "jeffrey-lim-jarne-blade-right-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle", resolve_binds_by_sym = true }) -- No caps swap
+hl.device({ name = "jarne-blade-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle", resolve_binds_by_sym = true }) -- No caps swap
+hl.device({ name = "jeffrey-lim-jarne-left-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle", resolve_binds_by_sym = true }) -- No caps swap
 -- stupid this just goes for all keyboards:
-hl.device({ name = "gsr-ui-virtual-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle" }) -- No caps swap
-hl.device({ name = "jarne-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle" }) -- No caps swap
+hl.device({ name = "gsr-ui-virtual-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle", resolve_binds_by_sym = true }) -- No caps swap
+hl.device({ name = "jarne-keyboard", kb_layout = "us,no", kb_options = "grp:win_space_toggle", resolve_binds_by_sym = true }) -- No caps swap
 
 -- touchpad
 hl.device({ name = "msft0001:00-06cb:ce44-touchpad", sensitivity = 0.1 })

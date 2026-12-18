@@ -1,0 +1,30 @@
+#!/bin/bash
+# Toggle screen recording. Records the monitor that has focus at start;
+# the recording stays on that monitor when focus moves. When it stops, clipedit
+# opens: trim, speed, crop, draw, then it copies the clip to the clipboard.
+# screenrec is built from ~/Documents/dotfiles/screenrec (cargo install --path screenrec).
+# While it records, waybar's custom/recording module (signal 9) shows a red dot on that monitor's bar.
+
+# second press: SIGINT makes screenrec finish the file
+pkill -INT -x screenrec && exit
+
+dir="$HOME/.cache/screenrec"
+mkdir -p "$dir"
+find "$dir" -type f -mtime +0 -delete # recordings and clips from before yesterday
+mon=$(hyprctl activeworkspace -j | jq -r '.monitor')
+# MKV: has a seek index for the editor, and stays readable if the recorder is killed
+file="$dir/rec-$(date +%F_%H-%M-%S).mkv"
+log="$XDG_RUNTIME_DIR/screenrec.log"
+
+"$HOME/.cargo/bin/screenrec" "$mon" "$file" 2>"$log" &
+pid=$!
+sleep 0.2 # let screenrec start, so waybar finds it
+pkill -RTMIN+9 waybar
+
+wait $pid
+status=$?
+pkill -RTMIN+9 waybar
+if [ $status = 0 ]; then
+  exec uwsm app -- clipedit "$file"
+fi
+notify-send -u critical "Recording failed" "$(cat "$log")"

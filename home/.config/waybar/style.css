@@ -22,7 +22,7 @@ window#waybar.empty {
 #custom-rofi,
 #tray,
 #pulseaudio,
-#backlight,
+#custom-brightness,
 #network,
 #custom-right,
 #custom-left {
@@ -101,7 +101,7 @@ tooltip {
   padding-right: 19px;
 }
 
-#backlight {
+#custom-brightness {
   color: #ffffff;
   padding-left: 0px;
   padding-right: 19px;
@@ -129,6 +129,11 @@ tooltip {
 
 #tray {
   padding-left: 0px;
+  padding-right: 19px;
+}
+
+#custom-recording {
+  color: #ff3b30;
   padding-right: 19px;
 }
 

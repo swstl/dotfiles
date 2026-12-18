@@ -155,9 +155,19 @@ else
     echo "  no deps file found, skipping."
 fi
 
+# Screen recorder used by the SUPER+ALT+P toggle (home/.local/share/bin/screenrecord)
+echo "Building screenrec..."
+cargo install --path "$DOTFILES/screenrec" || echo -e "\033[31mCould not build screenrec (needs a Rust toolchain).\033[0m"
+
 # Mic noise filter (home/.config/pipewire/filter-chain.conf.d); needs the plugins from deps
 echo "Enabling mic noise filter..."
 systemctl --user enable --now filter-chain.service || echo -e "\033[31mCould not enable filter-chain.service.\033[0m"
+
+# Monitor brightness over DDC/CI (waybar backlight). The repo's ddcci package does not build on
+# kernel 7.x; the AUR one carries the fix. The udev rule is copied, not linked: /home mounts after udev starts.
+echo "Setting up monitor brightness (ddcci)..."
+paru -S --needed --noconfirm aur/ddcci-driver-linux-dkms-git || echo -e "\033[31mCould not install ddcci-driver-linux-dkms-git.\033[0m"
+sudo install -m644 "$DOTFILES/system/99-ddcci.rules" /etc/udev/rules.d/
 
 # Allow sddm to traverse home dir so it can read theme files symlinked from dotfiles
 if id sddm &>/dev/null; then

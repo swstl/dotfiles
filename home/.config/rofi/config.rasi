@@ -3,6 +3,9 @@ configuration{
     icon-theme: "Papirus-Dark";
     show-icons: true;
     terminal: "kitty";
+    /* Start every app in its own systemd scope. Without this, apps live in
+       Hyprland's cgroup and an out-of-memory kill takes the whole session down. */
+    run-command: "uwsm app -- {cmd}";
     drun-display-format: "{icon} {name}";
     location: 0;
     disable-history: false;

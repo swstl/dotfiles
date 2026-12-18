@@ -1,0 +1,26 @@
+/* Only active while <html> has .ytf-block (daytime). */
+
+/* Home feed: keep the page so the search bar stays, hide the grid. */
+html.ytf-block ytd-browse[page-subtype="home"] #primary,
+html.ytf-block ytd-browse[page-subtype="home"] #chips-wrapper,
+
+/* Watch page: related videos, end screen, end cards. */
+html.ytf-block ytd-watch-flexy #secondary,
+html.ytf-block ytd-watch-flexy #related,
+html.ytf-block .ytp-endscreen-content,
+html.ytf-block .ytp-ce-element,
+html.ytf-block .ytp-autonav-endscreen-upnext-container,
+
+/* Shorts shelves anywhere (search, channels), plus sidebar entries. */
+html.ytf-block ytd-reel-shelf-renderer,
+html.ytf-block ytd-rich-shelf-renderer[is-shorts],
+html.ytf-block grid-shelf-view-model,
+html.ytf-block ytm-shorts-lockup-view-model,
+html.ytf-block ytd-guide-entry-renderer:has(a[title="Shorts"]),
+html.ytf-block ytd-mini-guide-entry-renderer[aria-label="Shorts"],
+
+/* Search results: "People also watched" style shelves. */
+html.ytf-block ytd-search ytd-shelf-renderer,
+html.ytf-block ytd-search ytd-horizontal-card-list-renderer {
+  display: none !important;
+}

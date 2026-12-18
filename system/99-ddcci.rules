@@ -1,0 +1,8 @@
+# Exposes the external monitors as /sys/class/backlight/ddcci* (waybar backlight, brightnessctl).
+# Needs ddcci-driver-linux-dkms-git (AUR). The driver cannot auto-probe monitors on kernel 6.8+,
+# so register a DDC/CI client (address 0x37) on every NVIDIA i2c adapter. Ports without a monitor
+# just fail the probe. ddcci and ddcci_backlight load by themselves via modalias.
+#
+# Install as a COPY, not a symlink: /home is not mounted yet when udev starts at boot.
+#   sudo install -m644 system/99-ddcci.rules /etc/udev/rules.d/
+ACTION=="add", SUBSYSTEM=="i2c", KERNEL=="i2c-[0-9]*", ATTR{name}=="NVIDIA i2c adapter *", RUN+="/bin/sh -c 'echo ddcci 0x37 > /sys/bus/i2c/devices/%k/new_device'"

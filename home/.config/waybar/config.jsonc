@@ -10,11 +10,18 @@
     "gtk-layer-shell": true,
 
 
-	"modules-left": ["custom/left","custom/rofi","temperature","backlight","pulseaudio","battery","custom/right"],
+	"modules-left": ["custom/left","custom/rofi","temperature","custom/brightness","pulseaudio","battery","custom/right"],
 	"modules-center": ["custom/left","hyprland/workspaces","custom/right"],
-	"modules-right": ["custom/left","tray","network","clock","custom/right"],
+	"modules-right": ["custom/left","custom/recording","tray","network","clock","custom/right"],
 
- 
+   "custom/recording": {
+    // red dot on the bar of the monitor being recorded (SUPER+ALT+P, screenrecord sends the signal)
+    "exec": "pgrep -xa screenrec | grep -qw \"$WAYBAR_OUTPUT_NAME\" && echo '●'",
+    "signal": 9,
+    "interval": "once",
+    "tooltip": false
+   },
+
    "network": {
         "tooltip": true,
         "format-wifi": "<span foreground='#ffffff'><span size='20480'></span>  {bandwidthDownBytes}</span> <span foreground='#aaaaaa'><span size='20480'></span>  {bandwidthUpBytes}</span>",
@@ -103,17 +110,22 @@
 		},
 
 
-   "backlight": {
-    "device": "intel_backlight",
-    "on-scroll-up": "light -A 7",
-    "on-scroll-down": "light -U 7",
-    "format": "<span size='20480'>{icon}</span> {percent}%",
+   "custom/brightness": {
+    // per-monitor brightness over DDC/CI, see brightness.sh
+    "exec": "~/.config/waybar/brightness.sh",
+    "return-type": "json",
+    "signal": 8,
+    "interval": 30,
+    "exec-on-event": false,
+    "on-scroll-up": "~/.config/waybar/brightness.sh 7%+",
+    "on-scroll-down": "~/.config/waybar/brightness.sh 7%-",
+    "format": "<span size='14336'>{icon}</span> {text}%",
     "format-icons": [
-      "🌕",
-      "🌔",
-      "🌓",
+      "🌑",
       "🌒",
-      "🌑"
+      "🌓",
+      "🌔",
+      "🌕"
     ]
    },
 

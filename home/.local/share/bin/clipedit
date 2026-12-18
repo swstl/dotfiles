@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""clipedit <video>: small editor that opens after a screen recording (screenrecord).
+
+Trim, speed up, crop and draw on the clip. Each drawing and crop has a start time and
+shows for a set number of seconds of the final clip, or until a time in the recording.
+Dragging one row of the list onto another groups them under one timing. A crop that
+covers the whole clip sets the output frame; a crop shown for part of it zooms in.
+The export fits the clip under a size limit (it lowers bitrate, then frame rate, then
+resolution) and copies it to the clipboard as a file (text/uri-list), so Ctrl+V in
+Discord attaches it.
+
+Preview frames are decoded with ffmpeg, which seeks to the exact frame.
+The export is two-pass libx264.
+"""
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
+
+OUT_DIR = os.path.expanduser("~/.cache/screenrec")  # screenrecord deletes files older than a day
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "clipedit.json")
+PREVIEW_W = 1280  # preview frames are decoded at most this wide
+PREVIEW_FPS = 30
+DEFAULT_SHOW = 3.0  # seconds a new drawing stays visible in the final clip
+# Bits per pixel per frame. Below MIN_BPP the export drops to 30 fps, then to a lower
+# resolution. Raise it for sharper but smaller video; lower it to keep resolution longer.
+MIN_BPP = 0.05
+MAX_BPP = 0.15  # a short clip stops at this quality instead of filling the whole size limit
+TOOLS = ("pen", "arrow", "box", "text", "crop")
+HINT = "Space play · ←/→ frame · I/O clip start/end · Ctrl+Z undo · Enter copy · Esc close"
+
+
+def even(x):
+    return max(2, int(x) // 2 * 2)
+
+
+def probe(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height,r_frame_rate:format=duration", "-of", "json", path],
+        capture_output=True, text=True, check=True).stdout
+    j = json.loads(out)
+    s = j["streams"][0]
+    num, den = s["r_frame_rate"].split("/")
+    return int(s["width"]), int(s["height"]), float(num) / float(den), float(j["format"]["duration"])
+
+
+def rect_of(pts, vw, vh):
+    """Crop rectangle from a drag, in video pixels, with even sizes (yuv420p needs them)."""
+    (x0, y0), (x1, y1) = pts[0], pts[-1]
+    x, y = int(min(x0, x1)) // 2 * 2, int(min(y0, y1)) // 2 * 2
+    w = min(int(abs(x1 - x0)), vw - x) // 2 * 2
+    h = min(int(abs(y1 - y0)), vh - y) // 2 * 2
+    return x, y, w, h
+
+
+def fit(rect, aspect, vw, vh):
+    """Grow rect around its centre to the aspect ratio, staying inside the video."""
+    x, y, w, h = rect
+    w2 = min(max(w, h * aspect), vw)
+    h2 = min(w2 / aspect, vh)
+    w2 = h2 * aspect
+    x2 = min(max(x + (w - w2) / 2, 0), vw - w2)
+    y2 = min(max(y + (h - h2) / 2, 0), vh - h2)
+    return int(x2) // 2 * 2, int(y2) // 2 * 2, even(w2), even(h2)
+
+
+def crop_plan(crops, trim, vw, vh):
+    """Split crops into the base crop and the zooms.
+
+    The last crop shown for the whole trimmed clip is the base: it sets the output frame.
+    Every other crop is a zoom, grown to the output's aspect ratio so it fills the frame.
+    Crops are dicts with rect, start and end (recording seconds)."""
+    whole = [c for c in crops if c["start"] <= trim[0] + 0.01 and c["end"] >= trim[1] - 0.01]
+    base = whole[-1]["rect"] if whole else (0, 0, vw // 2 * 2, vh // 2 * 2)
+    zooms = [dict(c, rect=fit(c["rect"], base[2] / base[3], vw, vh)) for c in crops if c not in whole]
+    return base, zooms
+
+
+def paint(cr, a):
+    """Draw one drawing in video pixel coordinates (preview and export share this)."""
+    r, g, b, alpha = a["color"]
+    cr.set_source_rgba(r, g, b, alpha)
+    cr.set_line_width(a["width"])
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    pts, kind = a["pts"], a["kind"]
+    if kind == "pen":
+        cr.move_to(*pts[0])
+        for p in pts[1:]:
+            cr.line_to(*p)
+        if len(pts) == 1:
+            cr.line_to(pts[0][0] + 0.1, pts[0][1])  # a click draws a dot
+        cr.stroke()
+    elif kind == "box":
+        (x0, y0), (x1, y1) = pts[0], pts[-1]
+        cr.rectangle(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+        cr.stroke()
+    elif kind == "arrow":
+        (x0, y0), (x1, y1) = pts[0], pts[-1]
+        cr.move_to(x0, y0)
+        cr.line_to(x1, y1)
+        angle, head = math.atan2(y1 - y0, x1 - x0), max(4 * a["width"], 18)
+        for turn in (2.6, -2.6):
+            cr.move_to(x1, y1)
+            cr.line_to(x1 + head * math.cos(angle + turn), y1 + head * math.sin(angle + turn))
+        cr.stroke()
+    elif kind == "text":
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(max(16, a["width"] * 7))
+        cr.move_to(*pts[0])
+        cr.text_path(a["text"])
+        cr.set_source_rgba(0, 0, 0, alpha)  # dark outline keeps text readable on any background
+        cr.set_line_width(max(2, a["width"] / 1.5))
+        cr.stroke_preserve()
+        cr.set_source_rgba(r, g, b, alpha)
+        cr.fill()
+
+
+def pick_size(cw, ch, fps, rate):
+    """Largest resolution and frame rate that still gets MIN_BPP at this bitrate."""
+    heights = [ch] + [h for h in (1080, 720, 540, 480, 360, 240) if h < ch]
+    rates = [fps] + ([30] if fps > 30 else [])
+    for h in heights:
+        w, h = even(cw * h / ch), even(h)
+        for f in rates:
+            if rate / (w * h * f) >= MIN_BPP:
+                return w, h, f
+    return w, h, rates[-1]  # smallest option; the bitrate decides the rest
+
+
+def run_ffmpeg(cmd, dur, progress):
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for line in proc.stdout:
+        key, _, value = line.strip().partition("=")
+        if key == "out_time_us" and value.isdigit():
+            progress(min(int(value) / 1e6 / dur, 1))
+    err = proc.stderr.read().strip()
+    if proc.wait():
+        raise RuntimeError(err.splitlines()[-1] if err else f"ffmpeg exited with {proc.returncode}")
+
+
+def encode(job, progress):
+    """Render the edit with ffmpeg; return (path, size in bytes, description)."""
+    start, end = job["trim"]
+    speed = job["speed"]
+    out_dur = (end - start) / speed
+    base, zooms = crop_plan(job["crops"], job["trim"], job["vw"], job["vh"])
+    cx, cy, cw, ch = base
+    max_bytes = job["max_mb"] * 1_000_000
+    budget = max_bytes * 8 * 0.95 / out_dur  # bits per second; 5% left for the container
+    w, h, fps = pick_size(cw, ch, min(job["fps"], 60), budget)
+    rate = min(budget, w * h * fps * MAX_BPP)
+
+    tmp = tempfile.mkdtemp(prefix="clipedit-")
+    try:
+        inputs = ["-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", job["src"]]
+        graph = ["[0:v]setpts=PTS-STARTPTS[v0]"]
+        # Each drawing becomes a transparent PNG laid over the video while it is visible.
+        # Times here are in the trimmed recording, before the speed-up.
+        for i, ann in enumerate(job["anns"], 1):
+            png = os.path.join(tmp, f"draw{i}.png")
+            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, job["vw"], job["vh"])
+            paint(cairo.Context(surface), ann)
+            surface.write_to_png(png)
+            inputs += ["-i", png]
+            graph.append(f"[v{i - 1}][{i}:v]overlay="
+                         f"enable='between(t,{ann['start'] - start:.3f},{ann['end'] - start:.3f})'[v{i}]")
+        # The base crop fills the frame; each zoom is a second crop of the same frames,
+        # scaled to the same size and laid over it while the zoom is shown.
+        # Times here are in the final clip, after the speed-up.
+        n = len(zooms)
+        graph.append(f"[v{len(job['anns'])}]setpts=PTS/{speed},fps={fps},split={n + 1}"
+                     + "".join(f"[s{k}]" for k in range(n + 1)))
+        graph.append(f"[s0]crop={cw}:{ch}:{cx}:{cy},scale={w}:{h}:flags=lanczos[o0]")
+        for k, z in enumerate(zooms, 1):
+            zx, zy, zw, zh = z["rect"]
+            graph.append(f"[s{k}]crop={zw}:{zh}:{zx}:{zy},scale={w}:{h}:flags=lanczos[z{k}]")
+            graph.append(f"[o{k - 1}][z{k}]overlay=enable='between(t,"
+                         f"{(z['start'] - start) / speed:.3f},{(z['end'] - start) / speed:.3f})'[o{k}]")
+        graph.append(f"[o{n}]format=yuv420p[out]")
+
+        os.makedirs(OUT_DIR, exist_ok=True)
+        out = os.path.join(OUT_DIR, time.strftime("clip-%Y-%m-%d_%H-%M-%S.mp4"))
+        base = ["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", ";".join(graph),
+                "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "medium",
+                "-passlogfile", os.path.join(tmp, "x264"), "-progress", "pipe:1", "-nostats"]
+        desc = f"{w}×{h}, {fps:g} fps"
+        for _ in range(3):
+            for p, target in ((1, ["-f", "null", "-"]), (2, ["-movflags", "+faststart", out])):
+                cmd = base + ["-b:v", str(int(rate)), "-pass", str(p), *target]
+                run_ffmpeg(cmd, out_dur, lambda f, p=p: progress((p - 1 + f) / 2, f"Encoding {desc}, pass {p} of 2"))
+            size = os.path.getsize(out)
+            if size <= max_bytes:
+                return out, size, desc
+            rate *= max_bytes * 0.97 / size  # two-pass overshot: aim lower and encode again
+        raise RuntimeError(f"Still {size / 1e6:.1f} MB after 3 tries")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w") as f:
+        json.dump(state, f)
+
+
+class Preview:
+    """Decodes preview frames with ffmpeg: one frame per seek, a paced stream while playing."""
+
+    def __init__(self, path, vw, vh, on_frame):
+        self.path = path
+        self.w = even(min(vw, PREVIEW_W))
+        self.h = even(vh * self.w / vw)
+        self.on_frame = on_frame  # called on the main loop with (time, texture, playing)
+        self.proc = None  # ffmpeg process while playing
+        self.lock = threading.Lock()
+        self.wanted = None
+        self.seeking = False
+
+    def cmd(self, t, vf, frames=None):
+        cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", self.path, "-an",
+               "-vf", f"{vf}scale={self.w}:{self.h}"]
+        if frames:
+            cmd += ["-frames:v", str(frames)]
+        return cmd + ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+
+    def deliver(self, t, data, playing):
+        texture = Gdk.MemoryTexture.new(self.w, self.h, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(data), self.w * 3)
+        self.on_frame(t, texture, playing)
+
+    def seek(self, t):
+        # While a decode runs, only the newest request is kept (fast scrubbing).
+        with self.lock:
+            self.wanted = t
+            if self.seeking:
+                return
+            self.seeking = True
+        threading.Thread(target=self.seek_loop, daemon=True).start()
+
+    def seek_loop(self):
+        while True:
+            with self.lock:
+                t, self.wanted = self.wanted, None
+                if t is None:
+                    self.seeking = False
+                    return
+            data = subprocess.run(self.cmd(t, "", 1), capture_output=True).stdout
+            if len(data) == self.w * self.h * 3:
+                GLib.idle_add(self.deliver, t, data, False)
+
+    def play(self, t0, t_end, speed, on_end):
+        self.stop()
+        proc = subprocess.Popen(self.cmd(t0, f"fps={PREVIEW_FPS},"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.proc = proc
+        threading.Thread(target=self.play_loop, args=(proc, t0, t_end, speed, on_end), daemon=True).start()
+
+    def play_loop(self, proc, t0, t_end, speed, on_end):
+        size = self.w * self.h * 3
+        started, k = None, 0
+        while self.proc is proc:
+            data = proc.stdout.read(size)
+            t = t0 + k / PREVIEW_FPS
+            if len(data) < size or t >= t_end:
+                break
+            if started is None:
+                started = time.monotonic()  # pace from the first frame: the seek before it takes a while
+            late = time.monotonic() - (started + k / (PREVIEW_FPS * speed))
+            k += 1
+            if late > 1 / PREVIEW_FPS:
+                continue  # decoding fell behind: skip this frame
+            if late < 0:
+                time.sleep(-late)
+            GLib.idle_add(self.deliver, t, data, True)
+        proc.kill()
+        proc.wait()
+        if self.proc is proc:
+            self.proc = None
+            GLib.idle_add(on_end)
+
+    def stop(self):
+        proc, self.proc = self.proc, None
+        if proc:
+            proc.kill()
+
+
+class Editor(Gtk.ApplicationWindow):
+    def __init__(self, app, path):
+        super().__init__(application=app, title="Clip editor", default_width=1280, default_height=900)
+        self.path = path
+        self.vw, self.vh, self.fps, self.dur = probe(path)
+        self.t = 0.0  # playhead, seconds into the recording
+        self.trim = [0.0, self.dur]
+        # Drawings and crops in the order they were made: kind, pts, color, width, text,
+        # rect (crops, video pixels) and g, the timing shared by everything in one group:
+        # start (recording s), mode "for" (show: final clip s) or "until" (until: recording s).
+        self.anns = []
+        self.draft = None  # drawing or crop being dragged
+        self.syncing = False  # True while playback moves the slider
+        self.exporting = False
+        self.state = load_state()
+        self.preview = Preview(path, self.vw, self.vh, self.show_frame)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                       margin_top=8, margin_bottom=8, margin_start=8, margin_end=8)
+        self.set_child(root)
+        root.append(self.build_tools())
+
+        self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True, hexpand=True, vexpand=True)
+        self.area = Gtk.DrawingArea(hexpand=True, vexpand=True, focusable=True)  # takes keys away from text fields
+        self.area.set_draw_func(self.draw)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.drag_begin)
+        drag.connect("drag-update", self.drag_update)
+        drag.connect("drag-end", self.drag_end)
+        self.area.add_controller(drag)
+        video = Gtk.Overlay(child=self.picture)
+        video.add_overlay(self.area)
+        root.append(video)
+
+        root.append(self.build_timeline())
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.list.set_placeholder(Gtk.Label(label="Drawings show up here. Draw on the video to add one.", margin_top=8))
+        root.append(Gtk.ScrolledWindow(child=self.list, min_content_height=120, max_content_height=180,
+                                       propagate_natural_height=True))
+        root.append(self.build_export_row())
+
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+
+        self.update_labels()
+        self.preview.seek(0)
+
+    # ---- layout ----
+
+    def build_tools(self):
+        bar = Gtk.Box(spacing=6)
+        self.tool = TOOLS[0]
+        first = None
+        for name in TOOLS:
+            button = Gtk.ToggleButton(label=name.capitalize())
+            if first:
+                button.set_group(first)
+            else:
+                first = button
+                button.set_active(True)
+            button.connect("toggled", lambda b, n=name: b.get_active() and setattr(self, "tool", n))
+            bar.append(button)
+        self.color = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(), tooltip_text="Color")
+        rgba = Gdk.RGBA()
+        rgba.parse(self.state.get("color", "#ff3b30"))
+        self.color.set_rgba(rgba)
+        bar.append(self.color)
+        bar.append(Gtk.Label(label="Size"))
+        self.width = Gtk.SpinButton.new_with_range(1, 40, 1)
+        self.width.set_value(self.state.get("width", 6))
+        bar.append(self.width)
+        self.text = Gtk.Entry(placeholder_text="Text for the Text tool", hexpand=True)
+        bar.append(self.text)
+        undo = Gtk.Button(label="Undo")
+        undo.connect("clicked", lambda *_: self.undo())
+        bar.append(undo)
+        return bar
+
+    def build_timeline(self):
+        box = Gtk.Box(spacing=6)
+        self.play_btn = Gtk.Button(label="▶")
+        self.play_btn.connect("clicked", lambda *_: self.toggle_play())
+        box.append(self.play_btn)
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, self.dur, 0.01)
+        self.scale.set_draw_value(False)
+        self.scale.set_hexpand(True)
+        self.scale.connect("value-changed", self.on_scrub)
+        box.append(self.scale)
+        self.time_lbl = Gtk.Label(width_chars=15)
+        box.append(self.time_lbl)
+        for i, label in enumerate(("Start here (I)", "End here (O)")):
+            button = Gtk.Button(label=label, tooltip_text="Trim the clip at the playhead")
+            button.connect("clicked", lambda *_, i=i: self.set_trim(i))
+            box.append(button)
+        return box
+
+    def build_export_row(self):
+        box = Gtk.Box(spacing=6)
+        box.append(Gtk.Label(label="Speed"))
+        self.speed = Gtk.SpinButton.new_with_range(0.25, 16, 0.25)
+        self.speed.set_digits(2)
+        self.speed.set_value(1)
+        self.speed.connect("value-changed", lambda *_: (self.update_labels(), self.area.queue_draw()))
+        box.append(self.speed)
+        box.append(Gtk.Label(label="× · Max size"))
+        self.max_mb = Gtk.SpinButton.new_with_range(1, 500, 1)
+        self.max_mb.set_value(self.state.get("max_mb", 10))
+        box.append(self.max_mb)
+        box.append(Gtk.Label(label="MB"))
+        self.len_lbl = Gtk.Label(margin_start=12)
+        box.append(self.len_lbl)
+        self.status = Gtk.Label(label=HINT, hexpand=True, xalign=1, ellipsize=Pango.EllipsizeMode.END,
+                                css_classes=["dim-label"])
+        box.append(self.status)
+        self.progress = Gtk.ProgressBar(show_text=True, hexpand=True, visible=False, valign=Gtk.Align.CENTER)
+        box.append(self.progress)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda *_: self.close())
+        box.append(cancel)
+        self.copy_btn = Gtk.Button(label="Copy to clipboard", css_classes=["suggested-action"])
+        self.copy_btn.connect("clicked", lambda *_: self.export())
+        box.append(self.copy_btn)
+        return box
+
+    def rebuild_list(self):
+        self.list.remove_all()
+        groups = self.groups()
+        for i, g in enumerate(groups):
+            items = [a for a in self.anns if a["g"] is g]
+            box = Gtk.Box(spacing=6, margin_top=2, margin_bottom=2, margin_start=4, margin_end=4)
+            box.append(Gtk.Label(label="⠿", tooltip_text="Drag onto another row to group them under one timing"))
+            name = " + ".join(a["kind"].capitalize() + (f" “{a['text']}”" if a["kind"] == "text" else "")
+                              for a in items)
+            box.append(Gtk.Label(label=name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            box.append(Gtk.Label(label="from"))
+            start = Gtk.SpinButton.new_with_range(0, self.dur, 0.1)
+            start.set_digits(2)
+            start.set_value(g["start"])
+            start.connect("value-changed", lambda w, g=g: self.set_time(g, "start", w.get_value()))
+            box.append(start)
+            box.append(Gtk.Label(label="s,"))
+            mode = Gtk.DropDown.new_from_strings(["visible for", "visible until"])
+            mode.set_selected(g["mode"] == "until")
+            box.append(mode)
+            end = Gtk.SpinButton.new_with_range(0, 600, 0.1)
+            self.show_end(end, g)
+            end.connect("value-changed", lambda w, g=g: self.set_time(
+                g, "until" if g["mode"] == "until" else "show", w.get_value()))
+            mode.connect("notify::selected", lambda m, _, g=g, w=end: self.set_mode(g, m.get_selected() == 1, w))
+            box.append(end)
+            box.append(Gtk.Label(label="s"))
+            here = Gtk.Button(label="Start at playhead")
+            here.connect("clicked", lambda *_, w=start: w.set_value(self.t))
+            box.append(here)
+            stop = Gtk.Button(label="End at playhead")
+            stop.connect("clicked", lambda *_, g=g, w=end: w.set_value(
+                self.t if g["mode"] == "until" else (self.t - g["start"]) / self.speed.get_value()))
+            box.append(stop)
+            go = Gtk.Button(label="Go to")
+            go.connect("clicked", lambda *_, g=g: self.seek_to(g["start"]))
+            box.append(go)
+            if len(items) > 1:
+                split = Gtk.Button(label="Ungroup")
+                split.connect("clicked", lambda *_, g=g: self.ungroup(g))
+                box.append(split)
+            remove = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Delete")
+            remove.connect("clicked", lambda *_, g=g: self.remove_group(g))
+            box.append(remove)
+
+            row = Gtk.ListBoxRow(child=box)
+            drag = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+            drag.connect("prepare", self.drag_prepare, i)
+            drag.connect("drag-begin", lambda src, _, row=row: src.set_icon(Gtk.WidgetPaintable.new(row), *self.drag_hot))
+            row.add_controller(drag)
+            drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+            drop.connect("drop", lambda _, value, x, y, g=g: self.merge(value, g, groups))
+            row.add_controller(drop)
+            self.list.append(row)
+        self.update_marks()
+
+    def show_end(self, spin, g):
+        """Set the end field up for the group's mode."""
+        until = g["mode"] == "until"
+        value = g["until"] if until else g["show"]  # set_range can clamp and overwrite it
+        spin.set_digits(2 if until else 1)
+        spin.set_range(*((0, self.dur) if until else (0.1, 600)))
+        spin.set_value(value)
+        spin.set_tooltip_text("Seconds into the recording, like “from”" if until
+                              else "Seconds in the final clip, after the speed-up")
+
+    def drag_prepare(self, source, x, y, i):
+        self.drag_hot = (int(x), int(y))
+        return Gdk.ContentProvider.new_for_value(f"clipedit-row:{i}")
+
+    def merge(self, value, dst, groups):
+        """A row dropped on another row joins that row's group and takes its timing."""
+        i = value.removeprefix("clipedit-row:")
+        if not i.isdigit() or groups[int(i)] is dst:
+            return False
+        src = groups[int(i)]
+        for a in self.anns:
+            if a["g"] is src:
+                a["g"] = dst
+        GLib.idle_add(self.rebuild_list)  # not now: the rows are still in use by the drop
+        self.area.queue_draw()
+        return True
+
+    # ---- state changes ----
+
+    def show_frame(self, t, texture, playing):
+        if playing != bool(self.preview.proc):
+            return  # a frame from a seek or playback that is already over
+        self.picture.set_paintable(texture)
+        if playing:
+            self.t = t
+            self.syncing = True
+            self.scale.set_value(t)
+            self.syncing = False
+            self.update_labels()
+            self.area.queue_draw()
+
+    def seek_to(self, t):
+        self.pause()
+        self.t = min(max(t, 0), self.dur)
+        self.syncing = True
+        self.scale.set_value(self.t)
+        self.syncing = False
+        self.preview.seek(self.t)
+        self.update_labels()
+        self.area.queue_draw()
+
+    def on_scrub(self, scale):
+        if not self.syncing:
+            self.seek_to(scale.get_value())
+
+    def toggle_play(self):
+        if self.preview.proc:
+            self.pause()
+            return
+        start, end = self.trim
+        if not start <= self.t < end - 0.05:
+            self.t = start
+        self.preview.play(self.t, end, self.speed.get_value(), self.play_ended)
+        self.play_btn.set_label("⏸")
+
+    def play_ended(self):
+        # The last frame starts up to one frame before the end; put the playhead on the end itself.
+        self.play_btn.set_label("▶")
+        self.t = self.trim[1]
+        self.syncing = True
+        self.scale.set_value(self.t)
+        self.syncing = False
+        self.update_labels()
+        self.area.queue_draw()
+
+    def pause(self):
+        self.preview.stop()
+        self.play_btn.set_label("▶")
+
+    def set_trim(self, i):
+        self.trim[i] = self.t
+        if self.trim[0] > self.trim[1] - 0.1:  # the other end is now on the wrong side
+            self.trim[1 - i] = (0.0, self.dur)[1 - i]
+        self.update_labels()
+        self.update_marks()
+
+    def style(self):
+        c = self.color.get_rgba()
+        return {"color": (c.red, c.green, c.blue, c.alpha), "width": self.width.get_value()}
+
+    def add_ann(self, a):
+        if a["kind"] == "crop":  # the whole clip, until its times change; then it zooms in
+            g = {"start": 0.0, "mode": "until", "show": DEFAULT_SHOW, "until": self.dur}
+        else:
+            g = {"start": self.t, "mode": "for", "show": DEFAULT_SHOW, "until": self.dur}
+        a.update(self.style(), g=g)
+        self.anns.append(a)
+        self.rebuild_list()
+        self.area.queue_draw()
+
+    def groups(self):
+        out = []
+        for a in self.anns:
+            if not any(a["g"] is g for g in out):
+                out.append(a["g"])
+        return out
+
+    def end_of(self, g):
+        return g["until"] if g["mode"] == "until" else g["start"] + g["show"] * self.speed.get_value()
+
+    def set_time(self, g, key, value):
+        g[key] = value
+        self.update_marks()
+        self.area.queue_draw()
+
+    def set_mode(self, g, until, spin):
+        end = self.end_of(g)  # the end stays where it is; only how it is given changes
+        g["mode"] = "until" if until else "for"
+        if until:
+            g["until"] = end
+        else:
+            g["show"] = max(0.1, (end - g["start"]) / self.speed.get_value())
+        self.show_end(spin, g)
+
+    def ungroup(self, g):
+        items = [a for a in self.anns if a["g"] is g]
+        for a in items[1:]:
+            a["g"] = dict(g)  # each keeps the timing it had
+        self.rebuild_list()
+
+    def remove_group(self, g):
+        self.anns = [a for a in self.anns if a["g"] is not g]
+        self.rebuild_list()
+        self.area.queue_draw()
+
+    def undo(self):
+        if self.anns:
+            self.anns.pop()
+            self.rebuild_list()
+            self.area.queue_draw()
+
+    def crops(self):
+        return [{"rect": a["rect"], "start": a["g"]["start"], "end": self.end_of(a["g"])}
+                for a in self.anns if a["kind"] == "crop"]
+
+    def update_labels(self):
+        start, end = self.trim
+        self.time_lbl.set_label(f"{self.t:6.2f} / {self.dur:.2f} s")
+        self.len_lbl.set_label(f"Clip {start:.2f}–{end:.2f} s → {(end - start) / self.speed.get_value():.1f} s long")
+
+    def update_marks(self):
+        self.scale.clear_marks()
+        for t in self.trim:
+            self.scale.add_mark(t, Gtk.PositionType.TOP, "▼")
+        for g in self.groups():
+            self.scale.add_mark(g["start"], Gtk.PositionType.BOTTOM, None)
+
+    # ---- drawing ----
+
+    def view(self):
+        w, h = self.area.get_width(), self.area.get_height()
+        s = min(w / self.vw, h / self.vh)
+        return s, (w - self.vw * s) / 2, (h - self.vh * s) / 2
+
+    def to_video(self, x, y):
+        s, ox, oy = self.view()
+        return min(max((x - ox) / s, 0), self.vw), min(max((y - oy) / s, 0), self.vh)
+
+    def draw(self, area, cr, w, h):
+        s, ox, oy = self.view()
+        cr.translate(ox, oy)
+        cr.scale(s, s)
+        for a in self.anns:
+            if a["kind"] != "crop" and a["g"]["start"] <= self.t < self.end_of(a["g"]):
+                paint(cr, a)
+        d = self.draft
+        if d and d["kind"] != "crop":
+            paint(cr, d)
+        if d and d["kind"] == "crop":
+            crop = rect_of(d["pts"], self.vw, self.vh)
+        else:  # what the export shows at the playhead
+            base, zooms = crop_plan(self.crops(), self.trim, self.vw, self.vh)
+            crop = next((z["rect"] for z in reversed(zooms) if z["start"] <= self.t < z["end"]), base)
+            crop = None if crop == (0, 0, self.vw // 2 * 2, self.vh // 2 * 2) else crop
+        if crop and crop[2] and crop[3]:
+            x, y, cw, ch = crop
+            cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+            cr.rectangle(0, 0, self.vw, self.vh)
+            cr.rectangle(x, y, cw, ch)
+            cr.set_source_rgba(0, 0, 0, 0.6)
+            cr.fill()
+            cr.rectangle(x, y, cw, ch)
+            cr.set_source_rgb(1, 1, 1)
+            cr.set_line_width(2 / s)
+            cr.set_dash([6 / s])
+            cr.stroke()
+
+    def drag_begin(self, gesture, x, y):
+        if self.exporting:
+            return
+        self.pause()
+        self.area.grab_focus()
+        self.drag_origin = (x, y)
+        p = self.to_video(x, y)
+        if self.tool == "text":
+            text = self.text.get_text().strip()
+            if text:
+                self.add_ann({"kind": "text", "pts": [p], "text": text})
+            else:
+                self.status.set_label("Type the text in the box at the top first, then click where it goes")
+                self.text.grab_focus()
+            return
+        self.draft = {"kind": self.tool, "pts": [p], **self.style()}
+
+    def drag_update(self, gesture, dx, dy):
+        if not self.draft:
+            return
+        p = self.to_video(self.drag_origin[0] + dx, self.drag_origin[1] + dy)
+        if self.draft["kind"] == "pen":
+            self.draft["pts"].append(p)
+        else:
+            self.draft["pts"][1:] = [p]
+        self.area.queue_draw()
+
+    def drag_end(self, gesture, dx, dy):
+        d, self.draft = self.draft, None
+        if not d:
+            return
+        if d["kind"] == "crop":
+            rect = rect_of(d["pts"], self.vw, self.vh)
+            if rect[2] >= 16 and rect[3] >= 16:
+                self.add_ann(dict(d, rect=rect))
+        elif d["kind"] == "pen" or len(d["pts"]) > 1:
+            self.add_ann(d)
+        self.area.queue_draw()
+
+    # ---- keys and export ----
+
+    def on_key(self, controller, keyval, keycode, mods):
+        if isinstance(self.get_focus(), Gtk.Text):
+            return False  # typing in the text box or a number field
+        ctrl = mods & Gdk.ModifierType.CONTROL_MASK
+        if keyval == Gdk.KEY_space:
+            self.toggle_play()
+        elif keyval in (Gdk.KEY_Left, Gdk.KEY_Right):
+            self.seek_to(self.t + (1 if keyval == Gdk.KEY_Right else -1) / self.fps)
+        elif keyval in (Gdk.KEY_i, Gdk.KEY_I):
+            self.set_trim(0)
+        elif keyval in (Gdk.KEY_o, Gdk.KEY_O):
+            self.set_trim(1)
+        elif ctrl and keyval in (Gdk.KEY_z, Gdk.KEY_Z):
+            self.undo()
+        elif keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.export()
+        elif keyval == Gdk.KEY_Escape:
+            self.close()
+        else:
+            return False
+        return True
+
+    def export(self):
+        if self.exporting:
+            return
+        self.pause()
+        self.exporting = True
+        self.copy_btn.set_sensitive(False)
+        self.status.set_visible(False)
+        self.progress.set_visible(True)
+        self.state.update(max_mb=self.max_mb.get_value(), width=self.width.get_value(),
+                          color=self.color.get_rgba().to_string())
+        save_state(self.state)
+        job = {
+            "src": self.path, "vw": self.vw, "vh": self.vh, "fps": self.fps,
+            "trim": tuple(self.trim), "speed": self.speed.get_value(), "max_mb": self.max_mb.get_value(),
+            "crops": self.crops(),
+            "anns": [dict(a, start=a["g"]["start"], end=self.end_of(a["g"])) for a in self.anns if a["kind"] != "crop"],
+        }
+        threading.Thread(target=self.export_thread, args=(job,), daemon=True).start()
+
+    def export_thread(self, job):
+        def progress(fraction, text):
+            GLib.idle_add(self.progress.set_fraction, fraction)
+            GLib.idle_add(self.progress.set_text, text)
+        try:
+            out, size, desc = encode(job, progress)
+        except Exception as e:  # shown in the window; the user can change settings and retry
+            GLib.idle_add(self.export_failed, str(e))
+            return
+        GLib.idle_add(self.exported, out, size, desc)
+
+    def export_failed(self, message):
+        self.exporting = False
+        self.copy_btn.set_sensitive(True)
+        self.progress.set_visible(False)
+        self.status.set_visible(True)
+        self.status.set_label(f"Export failed: {message}")
+
+    def exported(self, out, size, desc):
+        # A file URI is what file managers put on the clipboard; Discord attaches it on Ctrl+V.
+        subprocess.run(["wl-copy", "-t", "text/uri-list", "file://" + urllib.parse.quote(out)])
+        subprocess.run(["notify-send", "Clip copied to clipboard", f"{size / 1e6:.1f} MB, {desc}"])
+        self.close()
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: clipedit <video>")
+    path = os.path.abspath(sys.argv[1])
+    app = Gtk.Application(application_id="local.clipedit", flags=Gio.ApplicationFlags.NON_UNIQUE)
+    def activate(app):
+        css = Gtk.CssProvider()
+        css.load_from_string("button:checked { background: #3584e4; color: white; }"  # selected tool
+                            "row:drop(active) { background: rgba(53, 132, 228, 0.35); }")  # group drop target
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Editor(app, path).present()
+
+    app.connect("activate", activate)
+    app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    main()
